@@ -1,249 +1,65 @@
-# 学习通助手（ChaoxingBot）
+# Learning-Platform Automation (Windows)
 
-一个 Windows 小工具：自动完成超星/学习通课程的**视频任务点**与**章节测验**，
-支持多门课程、指定起始节、倍速自动寻优，并自带图文使用教程。
+> A Windows desktop tool that automates the tedious part of online courses: video progress points and chapter quizzes — with the engineering that went into making it *not* guess.
 
-> ⚠️ 仅供个人学习与技术研究。请自行评估使用风险。
+> **Scope note.** Built for personal study workflows on my own account. It does not do reading, discussion, homework, or exams. Use and risks are the user's.
 
----
+## What it actually does
 
-## 它能做什么
-
-| 能力 | 说明 |
+| Capability | How |
 |---|---|
-| 跳过已完成 | 以目录页对勾 + 服务端 playTime 双重判定，不重复刷 |
-| 倍速刷视频 | 劫持 `playbackRate`，播放器以为 2 倍，实际 8~16 倍 |
-| 自动降速 | 检测到进度回退（哪怕 1 秒）自动降 1/4，停在安全档位 |
-| 自动答题 | 截图 OCR 取题干 → 直连大模型 API → 自动勾选、提交、验分 |
-| 多课程 | 一次列出账号下所有课程，可多选依次跑 |
-| 指定起始节 | 从第 N 节开始，前面的不检查 |
-| 不瞎猜 | 没有把握的题不提交，避免把分数做低 |
+| Skip finished work | Two independent signals: directory-page checkmarks **and** the server-side `playTime`, so a half-watched section is not treated as done |
+| Speed up playback | Drives the page's own `playbackRate` — the player believes 2×, the wall clock sees 8–16× |
+| Back off automatically | Watches for progress regressions of even **1 second** and steps down a quarter each time, parking at the last known-safe rate |
+| Answer quizzes | Screenshot → OCR → question text → a LLM API → click the matching option → submit → read the score back |
+| Refuse to guess | If the model is not confident, the question is **left unsubmitted** rather than risking a lower score |
+| Multi-course | Enumerates every course on the account, lets you pick several, runs them in order |
+| Resume anywhere | Start from section N; everything before it is left untouched |
 
-不处理：阅读、讨论、作业、考试（主观题与监考类）。
+## Engineering highlights
 
----
+```text
+cxq/
+  browser.py    Playwright driving the system Edge (no bundled Chromium)
+  video.py      playbackRate control + the regression watchdog
+  ocr.py        screen capture → text (system OCR language pack)
+  webbrain.py   LLM client: prompt building, answer parsing, confidence gate
+  quiz.py       option matching, submit, score read-back
+  qbank.py      local question bank + cache
+  session.py    login/session persistence
+  gui.py        Tkinter front-end
+  runner.py     per-course orchestration
+  trace.py      structured run log (what was attempted, what was skipped and why)
+```
 
-## 快速开始
+Design decisions worth naming:
 
-### 1. 环境
+- **Never trust one signal.** "Is this section finished?" is answered by the DOM *and* the API value; disagreement means "treat as unfinished".
+- **Adaptive degradation beats tuning.** Instead of one hardcoded "safe speed", the watchdog treats any progress rollback as evidence and lowers the rate — the tool finds the ceiling per course instead of shipping a guess.
+- **Idempotent by construction.** Every decision is recorded in `trace.py`'s log, so a re-run skips exactly what was done and nothing more.
+- **Packaging is part of the product.** PyInstaller spec ships a single `exe` so a non-technical user does not install Python.
+- **The GUI is thin on purpose.** It collects three inputs (account, courses, start section) and shows progress; all logic stays in the library, which is testable headless.
 
-- Windows 10/11，装有 **Microsoft Edge**（程序直接驱动系统 Edge，不额外下载浏览器）
-- 系统需有**中文 OCR 语言包**（中文系统默认就有）
-
-### 2. 拿一个免费的 AI 密钥
-
-题目由大模型回答，用智谱 GLM-4-Flash（**免费**）：
-
-1. 打开 <https://open.bigmodel.cn> 注册
-2. 控制台 → API 密钥 → 新建
-3. **创建那一刻会完整显示一次**，形如 `xxxxxxxx.xxxxxxxx`（中间有个点）
-4. 页面之后显示的 `abcd..wxyz` 是打码的，不是密钥
-
-### 3. 运行
+## Quick start
 
 ```bash
-# 源码方式
 pip install playwright requests pillow
+playwright install msedge      # or rely on the system Edge
 python -m cxq gui
-
-# 或者直接用打包好的 exe（双击）
-ChaoxingBot.exe
 ```
 
-界面顺序：
+The answer pipeline needs an LLM API key (the free GLM-4-Flash tier works). Configuration lives in `cxq/config.py`; nothing is committed.
 
-```
-① 环境检查 → ② 登录（扫码）→ 【设置AI密钥】→ ③ 体检 → ④ 开始跑
-```
+## Limits
 
-详细步骤见 [使用教程.txt](使用教程.txt)。
+- Windows only (Edge + system OCR language pack)
+- Videos and chapter quizzes only — no reading, discussion, homework, proctored exams
+- Single account at a time; no parallel sessions
 
----
+## What I took away
 
-## 原理
+Playback-rate manipulation, DOM/API disagreement handling, OCR-to-structured-text, and a confidence gate that turns "the model is unsure" into a safe no-op rather than a wrong answer — those four patterns show up in every automation I have written since.
 
-### 视频：让播放器以为自己只有 2 倍速
+## License
 
-```js
-const d = Object.getOwnPropertyDescriptor(proto, 'playbackRate');
-Object.defineProperty(proto, 'playbackRate', {
-  get() { return 2; },               // 播放器读到 2，认为合规
-  set(v) { d.set.call(this, real); } // 实际写入 8~16
-});
-```
-
-心跳里的 `playingTime` 就按真实倍速增长，且 `isdrag=0`（不是拖动）。
-倍率过高会被判定成"拖动进度条"并回退，所以程序会盯着回退自动降档。
-
-### 题目：字体混淆靠 OCR 绕过
-
-学习通用自定义字体混淆题干，DOM 里是密文。但**屏幕上渲染的是真字**，
-所以截元素图 → Windows.Media.Ocr 识别。为保证纯净与可移植：
-
-- 截图取字节 → base64 → 走 PowerShell **stdin**
-- PowerShell 里用 `InMemoryRandomAccessStream` 解码，**全程不落盘**
-- 目录强制纯英文（WinRT 对中文路径敏感）
-- `device_scale_factor=3` 提升识别率
-
-### 答题：一次问完所有题
-
-```
-第1题（单选题）：…… A xxx  B xxx  C xxx  D xxx
-第2题（单选题）：……
-只输出答案，每题一行：1.A 2.B 3.ACD
-```
-
-OpenAI 兼容接口，默认 `https://open.bigmodel.cn/api/paas/v4` + `glm-4-flash`，
-换别家只改 `llm_base` / `llm_model` 两个字段。
-
----
-
-## 目录结构
-
-```
-cxq/
-  config.py      配置、可写目录探测、TLS 证书、临时目录
-  session.py     登录态三态探测、扫码登录
-  courses.py     列出账号下所有课程
-  tree.py        目录解析、任务点、完成标记（icon_yiwanc）
-  runner.py      主流程、单路播放、回退降速、起始节
-  video.py       心跳上报、倍速注入
-  quiz.py        题目扫描、OCR 取文、批量问答、填选校验
-  ocr.py         截图 OCR（纯内存，不落盘）
-  gui.py         Tkinter 界面
-docs/
-  学习通助手-开发对话记录.md   开发全过程与踩坑记录
-使用教程.txt                   面向小白的使用说明
-```
-
----
-
-## 配置项（data/config.json）
-
-| 键 | 默认 | 说明 |
-|---|---|---|
-| `real_rate` | 16 | 实际倍速，GUI 可拖 2~32 |
-| `heartbeat` | 3.5 | 心跳间隔（秒） |
-| `auto_quiz` | true | 是否自动做章节测验 |
-| `auto_exam` | false | 是否动考试（建议保持 false） |
-| `headless` | false | 无头模式（部分机器会影响播放） |
-| `llm_base` | 智谱 v4 | OpenAI 兼容地址 |
-| `llm_model` | glm-4-flash | 模型名 |
-| `llm_key` | 空 | 你的密钥，**只存在本地** |
-
----
-
-## 已知限制
-
-- 学习通**禁止同账号多页面同时播放**，第二个页面会把先开的踢下线 → 程序强制单路
-- 首页"已完成任务点 N/262"是缓存聚合值，会滞后，判断以单节数据为准
-- 刚看完的视频，目录页对勾可能几分钟后才更新
-- 网络异常时会跳过扫码流程、沿用已有登录态继续，但真正断网时无解
-
----
-
-## 开发记录
-
-完整的需求演变、11 个坑与修法见 [docs/学习通助手-开发对话记录.md](docs/学习通助手-开发对话记录.md)。
-
-
----
-
-## 界面
-
-![界面](docs/gui.jpg)
-
-网址栏下面有一行引导，第一次用照着顺序点：
-
-```
-第一次用：① 环境检查 → ② 登录（扫码）→ 【设置AI密钥】→ ③ 体检 → ④ 开始跑
-不知道网址：点【选择课程】直接选，不用复制链接
-```
-
-参数区（不懂就别动）：
-
-| 控件 | 作用 |
-|---|---|
-| 播放倍速 | 让播放器**以为**自己在几倍速（1~2，伪装用） |
-| 心跳间隔 | 多少秒上报一次进度（默认 3.5） |
-| **实际倍速** | 真正决定刷多快（2~32，默认 16）；被判拖动时自动降档 |
-| 自动测验 / 自动考试 | 是否自动做章节测验 / 考试（考试建议关） |
-| 无头 | 不显示浏览器窗口（部分机器会影响播放） |
-| 从第几节开始 | 填 5 就从第 5 节开始，前面的不检查 |
-
----
-
-## 一次真实运行
-
-### 环境自检
-
-```
-====================================================
-  学习通助手 v1.3.0 环境自检
-====================================================
-  [1] Python   3.13.15 (64bit)  √
-  [2] 依赖     requests √
-  [2] 依赖     tkinter 图形界面 √
-  [3] 依赖     playwright √
-  [4] 浏览器   可启动（v158.0.4370.45） √
-  [5] 登录态   已登录 √
-  [6] 数据目录 ...\data
-  [7] 临时目录 ...\data\tmp
-====================================================
-  结论：环境 OK，可以开始用
-====================================================
-```
-
-### 跑课
-
-```
-目录页解析到 133 个小节 / 243 个任务点
-课程《军事理论》 133 章 / 243 个任务点
-—— 1.1 国防的内涵（2 点）
-  ✓ 已完成（目录页打勾），跳过：1.1 国防的内涵
-—— 1.2 国防的职能与使命（2 点）
-  ▶ [video] 1.2.mp4
-  [B] 倍速已生效（真实 16 倍速，对外报告 2 倍速）
-  [B] 播放中… → 0s，视频帧 0 个
-  [B] 播放中… → 60s，视频帧 1 个
-  [B] 本节视频已到结尾，用时 70s
-  ▶ [work] 1.2 国防的职能与使命〔测验〕
-  截图 OCR：成功 3 / 3 题
-  有 3 题要问 AI（直连接口，一次问完）
-  API 回答：1.A 2.A 3.ACD
-  填选核对：3/3 题已选中
-  结果：score=100 pass=True
-  章节收尾：1.2 国防的职能与使命
-```
-
-关键几行：
-
-- `✓ 已完成（目录页打勾），跳过` —— **0 次请求**就跳过，这就是"不再从头扫"的关键
-- `倍速已生效（真实 16 倍速，对外报告 2 倍速）` —— 劫持生效
-- `填选核对：3/3` —— 填完立刻回读，杜绝"只点上一题"这种静默失败
-- `score=100 pass=True` —— 提交后从页面读回真实分数，不是自说自话
-
----
-
-## 常见问题
-
-**Q：双击没反应 / 窗口一闪就没？**
-杀毒软件（联想电脑管家、360、火绒）拦了未签名 exe，把文件夹加进信任区。
-
-**Q：提示 `登录态探测失败（网络问题，不等于没登录）`？**
-网络抖了一下，程序会用已有 cookie 继续跑，不影响。真正断网才需要处理。
-
-**Q：提示 `API 返回 401`？**
-密钥不对。常见原因是只复制了 32 位的 Key ID——完整密钥含一个英文句点，约 50 位。
-
-**Q：提示 `有 N 题没有可靠答案，本次不提交`？**
-AI 没给出答案，程序拒绝瞎猜。看上一行原因（429 限流 / 网络失败 / 没登录）。
-
-**Q：视频卡在 0 秒不动？**
-把【无头】勾掉，让浏览器窗口真的显示出来——视频必须真在播放，服务器才认。
-
-**Q：浏览器自己跳到"学习空间首页"？**
-同时开了两个实例，或你在别处点了视频。学习通只允许一路播放，关掉多余的。
-
-**Q：某节被跳过但其实没看完？**
-参数里"从第几节开始"填那一节的序号，重跑即可。
+MIT (code). Use responsibly — the upstream platform's terms are the user's responsibility.
